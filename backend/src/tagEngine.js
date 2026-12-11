@@ -710,7 +710,8 @@ class TagEngine {
     const effAddr = this._addrPlusOffset(idx.base, off * step);
     if (effAddr == null) return { value: null, quality: 'bad' };   // start address ไม่มีเลข
     // อ่าน target — synthetic tag ที่ address ใหม่ (decode แบบ base · string ใช้ words) บน device ของ tag เอง
-    const synthetic = { address: effAddr, dataType: bType, scale: tag.scale, words: isStr ? bWords : undefined };
+    // area travels with the address: FINS/Modbus pick the memory area from it (an Omron E3 base must not read DM)
+    const synthetic = { address: effAddr, area: tag.area, dataType: bType, scale: tag.scale, words: isStr ? bWords : undefined };
     return this._readSource(device, synthetic, driver);
   }
 
