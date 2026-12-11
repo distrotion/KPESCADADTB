@@ -256,6 +256,8 @@ class OmronFinsDriver {
 
   async writeTag(tag, value) {
     if (!this.connected) throw new Error('Not connected');
+    // EM (E0..E18) is read-only in KPE: it holds recipe/part tables the HMI owns
+    if (this._emBank(tag.area) !== null) throw new Error(`EM area ${tag.area} is read-only`);
     const areaCode = this._getAreaCode(tag.area || 'DM');
     const dt = (tag.dataType || 'INT16').toUpperCase();
     const { word, bit } = this._parseAddr(tag.address);
@@ -337,7 +339,18 @@ class OmronFinsDriver {
 
   _getAreaCode(area) {
     const map = { DM: 0x82, WR: 0xB1, HR: 0xB2, AR: 0xB3, CIO: 0xB0, TIM: 0x89, CNT: 0x89 };
-    return map[area.toUpperCase()] || 0x82;
+    const name = String(area || 'DM').toUpperCase();
+    const emBank = this._emBank(name);
+    if (emBank !== null) return emBank < 0x10 ? 0xA0 + emBank : 0x60 + (emBank - 0x10);
+    return map[name] || 0x82;
+  }
+
+  // EM bank number from an area name written the Omron way: E0..EF, E10..E18 (bank in hex) → null if not EM
+  _emBank(area) {
+    const m = /^E([0-9A-F]{1,2})$/.exec(String(area || '').toUpperCase());
+    if (!m) return null;
+    const bank = parseInt(m[1], 16);
+    return bank <= 0x18 ? bank : null;
   }
 
   _buildFinsCommand(mainCode, subCode, data) {
