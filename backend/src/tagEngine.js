@@ -512,10 +512,12 @@ class TagEngine {
     const result = {};
     for (const device of this.allDevices) {
       result[device.id] = { name: device.name, type: device.type, tags: {} };
-      const driver = this.drivers.get(device.id);
       // simulate/virtual → ถือว่า "connected" (active) เพื่อให้ UI ใช้งาน/เขียนค่าได้
       const isSim = device.type === 'virtual' || device.simulate;
-      result[device.id].connected = isSim ? true : (driver ? driver.connected : false);
+      // Same rule as the status sweep: a snapshot sent while a re-initialised driver is still
+      // reconnecting must not say "offline" when the sweep (recent good read) says online,
+      // or the UI stays stuck on Offline because no device_status change ever follows.
+      result[device.id].connected = this._deviceConnected(device);
       result[device.id].simulate = !!device.simulate;
       // tag พิเศษ (read-only, bool 0/1) — __online / __enabled
       for (const st of SPECIAL_TAGS) {

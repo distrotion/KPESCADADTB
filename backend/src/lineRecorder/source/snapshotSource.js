@@ -80,6 +80,9 @@ class SnapshotSource {
       for (const [k, ref] of Object.entries(p.paramTags || {})) {
         let v = this._tag((ref || {}).device, (ref || {}).tag);
         const d = (ref && ref.decimals != null) ? (Number(ref.decimals) || 0) : (fdec[k] || 0);   // จุดต่อบ่อ (override) → fallback จุดของ param
+        // fixed base the PLC adds to this station's value (raw units, e.g. 10000 + seconds) — removed only when present
+        const off = Number(ref && ref.offset) || 0;
+        if (v != null && off > 0) { const n = Number(v); if (Number.isFinite(n) && n >= off) v = n - off; }
         if (v != null && d > 0) { const n = Number(v); if (Number.isFinite(n)) v = Number((n / Math.pow(10, d)).toFixed(d)); }
         params[k] = v;
       }
