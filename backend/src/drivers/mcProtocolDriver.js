@@ -62,19 +62,43 @@ class MCProtocolDriver {
 
   // UDP เป็น connectionless — bind บอกแค่ socket ฝั่งเราพร้อม ไม่ได้แปลว่า PLC อยู่
   // → probe อ่านจริง 1 point ก่อนถือว่า online · ระหว่างใช้งานนับ timeout ติดกัน ครบ 3 = offline
+  _newUdpSocket(onError) {
+    const sock = dgram.createSocket('udp4');
+    sock.on('error', (err) => {
+      this.connected = false;
+      this._connecting = null;
+      console.error(`[MC Protocol/UDP] Error (${this.device.name}):`, err.message);
+      try { sock.close(); } catch (_) {}
+      if (this.socket === sock) this.socket = null;
+      if (onError) onError();
+    });
+    return sock;
+  }
+
+  // MC 3E has no serial number to pair a reply with its request. After a timeout the late reply is
+  // still on its way — on the same socket it would be taken by the NEXT request (2026-12-16 SOI8 plc41:
+  // per-tag reads all shifted 1-2 words → QC result written to the wrong tank). A fresh socket = new
+  // source port, so the late reply is dropped by the OS instead.
+  _udpRenewSocket() {
+    return new Promise((resolve) => {
+      const old = this.socket;
+      const sock = this._newUdpSocket(() => resolve(false));
+      sock.bind(() => {
+        this.socket = sock;
+        try { if (old) old.close(); } catch (_) {}
+        this._udpRenew = false;
+        this._udpRenewCount = (this._udpRenewCount || 0) + 1;
+        resolve(true);
+      });
+    });
+  }
+
   _connectUdp() {
     if (this.socket) { try { this.socket.close(); } catch (_) {} this.socket = null; }
+    this._udpRenew = false;
     this._connecting = new Promise((resolve) => {
-      const sock = dgram.createSocket('udp4');
+      const sock = this._newUdpSocket(() => resolve(false));
       this.socket = sock;
-      sock.on('error', (err) => {
-        this.connected = false;
-        this._connecting = null;
-        console.error(`[MC Protocol/UDP] Error (${this.device.name}):`, err.message);
-        try { sock.close(); } catch (_) {}
-        if (this.socket === sock) this.socket = null;
-        resolve(false);
-      });
       sock.bind(() => {
         this._udpProbe().then((ok) => {
           this.connected = ok;
@@ -111,23 +135,44 @@ class MCProtocolDriver {
   // ส่ง request → คืน response buffer เต็ม หรือ null — รองรับทั้ง TCP/UDP
   // ⚠️ serialize ทุกคำสั่งบน socket เดียว: MC 3E ไม่มี transaction ID จับคู่ req↔resp
   //    ถ้า read (poll) กับ write (set) ซ้อนกัน → response 2 คำสั่งปนกัน = ค่าหลาย tag มั่ว/สลับ
-  _transact(request, timeoutMs) {
-    const run = () => this._transactRaw(request, timeoutMs);
+  //   expectBytes = data bytes a normal reply must carry (read: words×2 / ceil(bits÷2) · write: 0)
+  _transact(request, timeoutMs, expectBytes) {
+    const run = () => this._transactRaw(request, timeoutMs, expectBytes);
     this._txChain = (this._txChain || Promise.resolve()).then(run, run);
     return this._txChain;
   }
 
-  _transactRaw(request, timeoutMs = 3000) {
+  // UDP: is this datagram a whole 3E reply of the size we asked for? (error replies always count —
+  // they carry their own 9-byte error block, and the caller turns them into null / a thrown error)
+  _udpReplyFits(msg, expectBytes) {
+    if (!msg || msg.length < 11 || msg[0] !== 0xD0 || msg[1] !== 0x00) return false;
+    if (msg.length !== 9 + msg.readUInt16LE(7)) return false;
+    if (msg.readUInt16LE(9) !== 0) return true;
+    return expectBytes == null || msg.length - 11 === expectBytes;
+  }
+
+  async _transactRaw(request, timeoutMs, expectBytes) {
+    if (timeoutMs == null) timeoutMs = Number(this.device.connection && this.device.connection.timeoutMs) || 3000;
+    if (this.transport === 'udp' && this._udpRenew && this.socket) await this._udpRenewSocket();
     return new Promise((resolve) => {
       const sock = this.socket;
       if (!sock) return resolve(null);
       if (this.transport === 'udp') {
         const { host, port } = this.device.connection;
-        const onMsg = (msg) => { clearTimeout(t); sock.removeListener('message', onMsg); this._udpMiss = 0; resolve(msg); };
+        const onMsg = (msg) => {
+          // wrong size = some other request's late reply → drop it and keep waiting for ours
+          if (!this._udpReplyFits(msg, expectBytes)) { this._udpDropped = (this._udpDropped || 0) + 1; return; }
+          clearTimeout(t); sock.removeListener('message', onMsg); this._udpMiss = 0; resolve(msg);
+        };
         sock.on('message', onMsg);
-        const t = setTimeout(() => { sock.removeListener('message', onMsg); this._udpNoReply(); resolve(null); }, timeoutMs);
+        const t = setTimeout(() => {
+          sock.removeListener('message', onMsg);
+          this._udpRenew = true;   // our reply may still arrive late → next request gets a fresh socket
+          this._udpNoReply();
+          resolve(null);
+        }, timeoutMs);
         sock.send(request, port, host, (err) => {
-          if (err) { clearTimeout(t); sock.removeListener('message', onMsg); this._udpNoReply(); resolve(null); }
+          if (err) { clearTimeout(t); sock.removeListener('message', onMsg); this._udpRenew = true; this._udpNoReply(); resolve(null); }
         });
       } else {
         let buf = Buffer.alloc(0);
@@ -367,8 +412,12 @@ class MCProtocolDriver {
     const subCmd = isBit ? 0x0001 : 0x0000;
     const request = this._buildRequest(0x0401, subCmd, payload);
 
-    const resp = await this._transact(request, timeoutMs);
-    return resp ? resp.slice(11) : null; // ตัด 11-byte 3E response header
+    const expectBytes = isBit ? Math.ceil(count / 2) : count * 2;
+    const resp = await this._transact(request, timeoutMs, expectBytes);
+    if (!resp || resp.length < 11) return null;
+    // end code ≠ 0 = PLC refused the read — its 9-byte error block is not data (was read as value 0)
+    if (resp.readUInt16LE(9) !== 0) return null;
+    return resp.slice(11); // ตัด 11-byte 3E response header
   }
 
   // valBuf = buffer ค่าที่จะเขียน (bit = nibble-packed, word = count*2 bytes little-endian)
@@ -386,7 +435,7 @@ class MCProtocolDriver {
     const request = this._buildRequest(0x1401, subCmd, payload);
 
     // ตรวจ end code ของ PLC (เดิมทิ้ง response → write ที่ PLC ปฏิเสธกลายเป็น "สำเร็จเงียบ ๆ" → ค่าไม่เปลี่ยนแต่ไม่มี error)
-    const resp = await this._transact(request);
+    const resp = await this._transact(request, undefined, 0);
     if (!resp || resp.length < 11) throw new Error(`MC write: ไม่มี/สั้นเกิน response (timeout?) @${deviceCode}${startAddr}`);
     const end = resp.readUInt16LE(9);   // 3E binary: end code อยู่ byte 9-10 (LE) · 0 = สำเร็จ
     if (end !== 0) throw new Error(`MC write ถูก PLC ปฏิเสธ: end code 0x${end.toString(16).padStart(4, '0')} @${deviceCode}${startAddr} (เช่น write-protect / write-during-RUN ปิด / device range / X เป็น input)`);

@@ -62,6 +62,7 @@ app.use('/api', (req, res, next) => {
 // ── License gate (Pi-only anti-clone · ดู docs/LICENSING.md · defense-in-depth — จุดหลักคือ Manager) ──
 //   invalid + "armed" (มี pubkey ฝัง) → /api ตอบ 403 ยกเว้น /health,/license + ไม่สตาร์ท engine
 //   นโยบาย rollout: no-pubkey (Phase A ยังไม่ฝัง key) = ยังไม่ arm → ไม่บล็อก · non-Pi = not-pi → ไม่บล็อก
+const { serialWrite } = require('./serialWrite');
 const LicenseManager = require('./licenseManager');
 const license = new LicenseManager();
 try { license.setLicenseFile(csvUtil.configFile('license.key')); } catch (_) {}
@@ -692,6 +693,19 @@ app.get('/api/devices/:id/serial-recent', (req, res) => {
   if (!drv || typeof drv.recent !== 'function') return res.json({ ok: true, frames: [] });
   const limit = Math.min(Number(req.query.limit) || 200, 2000);
   res.json({ ok: true, frames: drv.recent(limit) });
+});
+
+// raw bytes out of one side of a serial_bridge (e.g. a ticket to the printer) · off unless the device
+// has remoteWrite { enabled, sides } — rules + tests: src/serialWrite.js, test/serial-write.test.js
+app.post('/api/devices/:id/serial-write', (req, res) => {
+  const r = serialWrite(engine._findDevice(req.params.id), engine.drivers.get(req.params.id), req.body);
+  if (r.status === 200) {
+    try {
+      logActivity(req, { category: 'device', action: 'serial-write', target: req.params.id,
+        detail: `side=${r.body.side} bytes=${r.body.bytes}`, result: 'ok' });
+    } catch (_) {}
+  }
+  res.status(r.status).json(r.body);
 });
 
 app.get('/api/values', (req, res) => {
