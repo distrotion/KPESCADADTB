@@ -267,10 +267,12 @@ class ModbusDriver {
     await this.client.writeRegisters(startAddr, words);
   }
 
-  async readBlock(startAddr, count) {
+  async readBlock(startAddr, count, fc = 3) {
     if (!this.connected) return null;
     try {
-      const r = await this.client.readHoldingRegisters(startAddr, count);
+      const r = fc === 4
+        ? await this._retryOnce(() => this.client.readInputRegisters(startAddr, count))
+        : await this._retryOnce(() => this.client.readHoldingRegisters(startAddr, count));
       return r && Array.isArray(r.data) ? r.data.slice(0, count) : null;
     } catch (_) {
       return null;

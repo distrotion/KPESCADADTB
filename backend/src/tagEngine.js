@@ -11,6 +11,7 @@ const HidInputDriver  = require('./drivers/hidInputDriver');
 const SerialBridgeDriver = require('./drivers/serialBridgeDriver');
 const KpenetworkDriver = require('./drivers/kpenetworkDriver');
 const GpioDriver      = require('./drivers/gpioDriver');
+const { groupMcBlocks, decodeMcWords, decodeMcBit, groupFinsBlocks, decodeFinsWords, groupModbusBlocks, decodeModbusWords } = require('./drivers/blockPoll');
 
 // ── tag พิเศษต่อ device (read-only, engine คำนวณให้) — ค่าเป็น bool 0/1 ──
 //   __online  : offline=0 / online=1   ·   __enabled : disable=0 / enable=1
@@ -305,16 +306,7 @@ class TagEngine {
           }
           await driver.connect().catch(() => {});
         }
-        let sinceFast = 0;
-        for (const tag of device.tags) {
-          if (tag.simulate) continue; // sim tag — buffer คือ "ความจริง" อยู่แล้ว ไม่อ่านจาก device
-          const { value, quality } = await this._readSource(device, tag, driver);
-          this._setTagValue(device.id, tag.id, value, quality); // → return tag set (buffer)
-          if (quality === 'good') device._lastGoodRead = Date.now(); // online ตาม read สำเร็จ
-          // fast read: the priority tags again after every `every` normal reads, on the same connection
-          const fast = this._fastReadOf(device);
-          if (fast && ++sinceFast >= fast.every) { sinceFast = 0; await this._fastPass(device, driver); }
-        }
+        await this._blockPoll(device, driver);   // publishes each value as it is read
       } finally { polling = false; }
     };
 
@@ -715,6 +707,87 @@ class TagEngine {
     // area travels with the address: FINS/Modbus pick the memory area from it (an Omron E3 base must not read DM)
     const synthetic = { address: effAddr, area: tag.area, dataType: bType, scale: tag.scale, words: isStr ? bWords : undefined };
     return this._readSource(device, synthetic, driver);
+  }
+
+  /**
+   * Block-read poll for MC/FINS/Modbus — groups contiguous tags into a single request per area/FC,
+   * falls back to per-tag reads for non-blockable tags (INDEX, MULTI_BIT MC, bit-area) and on
+   * block-level errors (e.g. 0x4031 out-of-range). Other driver types fall through to per-tag.
+   * device.blockGap overrides the default max gap (words) between adjacent tags in a block.
+   */
+  async _blockPoll(device, driver) {
+    const type = device.type;
+    const isMc     = type === 'mc_protocol';
+    const isFins   = type === 'omron_fins';
+    const isModbus = type === 'modbus_tcp' || type === 'modbus_rtu';
+
+    const pollable = device.tags.filter(t => !t.simulate);
+    const gap = device.blockGap != null ? Number(device.blockGap) : undefined;
+
+    // every value goes to the buffer as soon as its request answers (a later write can't be overwritten by an
+    //   older value held until the end of the cycle) · fast read runs after every `every` requests
+    const live = () => this.drivers.get(device.id) === driver;   // device re-initialised meanwhile → stop
+    let requests = 0;
+    const publish = (tag, value, quality) => {
+      this._setTagValue(device.id, tag.id, value, quality);
+      if (quality === 'good') device._lastGoodRead = Date.now();
+    };
+    const counted = async () => {
+      requests++;
+      const f = this._fastReadOf(device);
+      if (f && requests % f.every === 0) await this._fastPass(device, driver);
+    };
+    const readOne = async (tag) => {
+      const r = await this._readSource(device, tag, driver);
+      if (!live()) return false;
+      publish(tag, r.value, r.quality);
+      await counted();
+      return live();
+    };
+
+    // Non-block drivers: per-tag reads only
+    if (!isMc && !isFins && !isModbus) {
+      for (const tag of pollable) if (!(await readOne(tag))) return;
+      return;
+    }
+
+    let blocks, solo;
+    if (isMc)          ({ blocks, solo } = groupMcBlocks(pollable, gap));
+    else if (isFins)   ({ blocks, solo } = groupFinsBlocks(pollable, gap));
+    else               ({ blocks, solo } = groupModbusBlocks(pollable, gap));
+
+    // Solo tags (INDEX, MULTI_BIT, X/Y, etc.) — individual reads
+    for (const tag of solo) if (!(await readOne(tag))) return;
+
+    // Block reads — one request per block, values handed back per tag
+    for (const block of blocks) {
+      let words = null;
+      try {
+        if (isMc)        words = await driver.readBlock(block.dc, block.start, block.total);
+        else if (isFins) words = await driver.readBlock(block.area, block.start, block.total);
+        else             words = await driver.readBlock(block.start, block.total, block.fc);
+      } catch (_) {}
+      if (!live()) return;
+
+      if (!words || words.length < block.total) {
+        // Block error (e.g. 0x4031 out-of-range) — fall back to per-tag so only the bad tags show bad
+        for (const item of block.items) if (!(await readOne(item.tag))) return;
+        continue;
+      }
+
+      for (const item of block.items) {
+        let value = null;
+        try {
+          if (block.bitArea) value = decodeMcBit(words, item.offset, item.bit);
+          else if (isMc)     value = decodeMcWords(item.tag, words, item.offset);
+          else if (isFins)   value = decodeFinsWords(item.tag, words, item.offset);
+          else               value = decodeModbusWords(item.tag, words, item.offset);
+        } catch (_) {}
+        publish(item.tag, value, (value !== null && value !== undefined) ? 'good' : 'bad');
+      }
+      await counted();
+      if (!live()) return;
+    }
   }
 
   /**

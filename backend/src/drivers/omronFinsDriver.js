@@ -435,6 +435,16 @@ class OmronFinsDriver {
     });
   }
 
+  // Read N words starting at wordAddr in the given area string (e.g. 'DM') — used by block poll
+  async readBlock(area, wordAddr, count) {
+    if (!this.connected) return null;
+    try {
+      return await this._readWords(this._getAreaCode(area), wordAddr, count);
+    } catch (_) {
+      return null;
+    }
+  }
+
   disconnect() {
     if (this.socket) {
       try { this.transport === 'tcp' ? this.socket.destroy() : this.socket.close(); } catch (_) {}
